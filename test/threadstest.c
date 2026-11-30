@@ -1154,6 +1154,123 @@ err:
     return testresult;
 }
 
+#if defined(OPENSSL_THREADS) && !defined(CRYPTO_TDEBUG)
+/*
+ * A thread draws random bytes from a library context that another thread
+ * then frees while the first thread is still running.  The freeing thread
+ * creates a new library context, which tends to get the address of the freed
+ * one, and makes it use a different DRBG type.  The first thread must get
+ * DRBGs of the new library context rather than those it had for the freed
+ * one, and stopping the thread must not touch the freed library context.
+ */
+#define CTXFREE_WORKER_DONE 1
+#define CTXFREE_CTX_FREED 2
+static uint64_t ctxfree_stage;
+static OSSL_LIB_CTX *ctxfree_new_libctx;
+static OSSL_LIB_CTX *ctxfree_old_libctx;
+
+static void ctxfree_signal(uint64_t stage)
+{
+    uint64_t ret;
+
+    if (!TEST_true(CRYPTO_atomic_or(&ctxfree_stage, stage, &ret, global_lock)))
+        multi_set_success(0);
+}
+
+static int ctxfree_wait(uint64_t stage)
+{
+    uint64_t current = 0;
+    int i;
+
+    /* Give up after about ten seconds */
+    for (i = 0; i < 10000; i++) {
+        if (!CRYPTO_atomic_load(&ctxfree_stage, &current, global_lock))
+            return 0;
+        if ((current & stage) != 0)
+            return 1;
+        OSSL_sleep(1);
+    }
+    return 0;
+}
+
+static int ctxfree_is_hash_drbg(EVP_RAND_CTX *rand)
+{
+    return rand != NULL && EVP_RAND_is_a(EVP_RAND_CTX_get0_rand(rand), "HASH-DRBG");
+}
+
+static void thread_rand_ctxfree_worker(void)
+{
+    EVP_RAND *meth = NULL;
+    EVP_RAND_CTX *custom = NULL;
+    unsigned char buf[32];
+
+    /*
+     * Exercise RAND_set0_private() before either default per-thread DRBG is
+     * created.  Historically that could leave both DRBGs without a thread
+     * stop handler once RAND_get0_public() saw this private slot populated.
+     */
+    if (!TEST_ptr(meth = EVP_RAND_fetch(ctxfree_old_libctx, "CTR-DRBG", NULL))
+        || !TEST_ptr(custom = EVP_RAND_CTX_new(meth, NULL))
+        || !TEST_true(RAND_set0_private(ctxfree_old_libctx, custom))) {
+        multi_set_success(0);
+    } else {
+        custom = NULL; /* RAND_set0_private() took ownership */
+        if (!TEST_int_eq(RAND_bytes_ex(ctxfree_old_libctx, buf, sizeof(buf), 0),
+                1))
+            multi_set_success(0);
+    }
+    EVP_RAND_CTX_free(custom);
+    EVP_RAND_free(meth);
+    ctxfree_signal(CTXFREE_WORKER_DONE);
+
+    if (!TEST_true(ctxfree_wait(CTXFREE_CTX_FREED))
+        || !TEST_true(ctxfree_is_hash_drbg(RAND_get0_public(ctxfree_new_libctx)))
+        || !TEST_true(ctxfree_is_hash_drbg(RAND_get0_private(ctxfree_new_libctx)))
+        || !TEST_int_eq(RAND_bytes_ex(ctxfree_new_libctx, buf, sizeof(buf), 0), 1))
+        multi_set_success(0);
+    /* The thread stop handlers of this thread run next, see run_thread() */
+}
+
+static int test_rand_thread_outlives_libctx(void)
+{
+    OSSL_PROVIDER *prov = NULL;
+    thread_t thread;
+    int started = 0, testresult = 0;
+
+    multi_initialise();
+    ctxfree_stage = 0;
+    ctxfree_new_libctx = NULL;
+    if (!TEST_ptr(ctxfree_old_libctx = OSSL_LIB_CTX_new())
+        || !TEST_ptr(prov = OSSL_PROVIDER_load(ctxfree_old_libctx, "default"))
+        || !TEST_true(started = run_thread(&thread, thread_rand_ctxfree_worker))
+        || !TEST_true(ctxfree_wait(CTXFREE_WORKER_DONE)))
+        goto err;
+
+    OSSL_PROVIDER_unload(prov);
+    prov = NULL;
+    OSSL_LIB_CTX_free(ctxfree_old_libctx);
+    ctxfree_old_libctx = NULL;
+
+    if (!TEST_ptr(ctxfree_new_libctx = OSSL_LIB_CTX_new())
+        || !TEST_ptr(prov = OSSL_PROVIDER_load(ctxfree_new_libctx, "default"))
+        || !TEST_true(RAND_set_DRBG_type(ctxfree_new_libctx, "HASH-DRBG", NULL,
+            NULL, "SHA2-256")))
+        goto err;
+    testresult = 1;
+err:
+    if (started) {
+        ctxfree_signal(CTXFREE_CTX_FREED);
+        if (!TEST_true(wait_for_thread(thread)))
+            testresult = 0;
+    }
+    OSSL_PROVIDER_unload(prov);
+    OSSL_LIB_CTX_free(ctxfree_old_libctx);
+    OSSL_LIB_CTX_free(ctxfree_new_libctx);
+    ctxfree_old_libctx = ctxfree_new_libctx = NULL;
+    return testresult && TEST_true(multi_success);
+}
+#endif
+
 static char *multi_load_provider = "legacy";
 /*
  * This test attempts to load several providers at the same time, and if
@@ -1680,6 +1797,9 @@ int setup_tests(void)
 #endif
     ADD_TEST(test_multi_shared_pkey_release);
     ADD_TEST(test_multi_load_unload_provider);
+#if defined(OPENSSL_THREADS) && !defined(CRYPTO_TDEBUG)
+    ADD_TEST(test_rand_thread_outlives_libctx);
+#endif
     ADD_TEST(test_obj_add);
 #if !defined(OPENSSL_NO_DGRAM) && !defined(OPENSSL_NO_SOCK)
     ADD_TEST(test_bio_dgram_pair);

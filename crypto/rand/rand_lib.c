@@ -19,6 +19,7 @@
 #include <openssl/provider.h>
 #include "internal/cryptlib.h"
 #include "internal/provider.h"
+#include "internal/refcount.h"
 #include "internal/thread_once.h"
 #include "internal/threads_common.h"
 #include "crypto/rand.h"
@@ -27,6 +28,23 @@
 #include "crypto/context.h"
 #include "internal/provider.h"
 #include "internal/common.h"
+
+typedef struct rand_thread_st RAND_THREAD;
+
+typedef struct rand_thread_list_st {
+    CRYPTO_RWLOCK *lock;
+    CRYPTO_REF_COUNT references;
+    RAND_THREAD *head;
+} RAND_THREAD_LIST;
+
+struct rand_thread_st {
+    EVP_RAND_CTX *public;
+    EVP_RAND_CTX *private;
+    RAND_THREAD_LIST *list;
+    RAND_THREAD *prev;
+    RAND_THREAD *next;
+    int linked;
+};
 
 typedef struct rand_global_st {
     /*
@@ -38,6 +56,12 @@ typedef struct rand_global_st {
      * (e.g. private keys) data respectively.
      */
     CRYPTO_RWLOCK *lock;
+
+    /* All thread-local DRBGs belonging to this library context. */
+    RAND_THREAD_LIST *threads;
+
+    /* Preserve the special early-cleanup behaviour of the global context. */
+    int is_global_default;
 
     EVP_RAND_CTX *seed;
 
@@ -82,6 +106,9 @@ typedef struct rand_global_st {
 static EVP_RAND_CTX *rand_get0_primary(OSSL_LIB_CTX *ctx, RAND_GLOBAL *dgbl);
 static EVP_RAND_CTX *rand_get0_public(OSSL_LIB_CTX *ctx, RAND_GLOBAL *dgbl);
 static EVP_RAND_CTX *rand_get0_private(OSSL_LIB_CTX *ctx, RAND_GLOBAL *dgbl);
+
+/* The former public-DRBG slot now contains the combined thread state. */
+#define CRYPTO_THREAD_LOCAL_DRBG_KEY CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY
 
 static RAND_GLOBAL *rand_get_global(OSSL_LIB_CTX *libctx)
 {
@@ -450,6 +477,150 @@ int RAND_bytes(unsigned char *buf, int num)
     return RAND_bytes_ex(NULL, buf, (size_t)num, 0);
 }
 
+static RAND_THREAD_LIST *rand_thread_list_new(void)
+{
+    RAND_THREAD_LIST *list = OPENSSL_zalloc(sizeof(*list));
+
+    if (list == NULL)
+        return NULL;
+    list->lock = CRYPTO_THREAD_lock_new();
+    if (list->lock == NULL || !CRYPTO_NEW_REF(&list->references, 1)) {
+        CRYPTO_THREAD_lock_free(list->lock);
+        OPENSSL_free(list);
+        return NULL;
+    }
+    return list;
+}
+
+static int rand_thread_list_up_ref(RAND_THREAD_LIST *list)
+{
+    int refs;
+
+    return CRYPTO_UP_REF(&list->references, &refs);
+}
+
+static void rand_thread_list_free(RAND_THREAD_LIST *list)
+{
+    int refs;
+
+    if (list == NULL || !CRYPTO_DOWN_REF(&list->references, &refs) || refs > 0)
+        return;
+    if (!ossl_assert(list->head == NULL))
+        return;
+    CRYPTO_FREE_REF(&list->references);
+    CRYPTO_THREAD_lock_free(list->lock);
+    OPENSSL_free(list);
+}
+
+/* list->lock must be held. */
+static void rand_thread_unlink(RAND_THREAD *state, int free_drbg)
+{
+    if (state->linked) {
+        if (state->prev == NULL)
+            state->list->head = state->next;
+        else
+            state->prev->next = state->next;
+        if (state->next != NULL)
+            state->next->prev = state->prev;
+        state->prev = state->next = NULL;
+        state->linked = 0;
+    }
+
+    if (free_drbg) {
+        EVP_RAND_CTX_free(state->public);
+        EVP_RAND_CTX_free(state->private);
+    }
+    state->public = state->private = NULL;
+}
+
+static void rand_delete_thread_state(void *arg)
+{
+    OSSL_LIB_CTX *ctx = arg;
+    RAND_THREAD *state;
+    RAND_THREAD_LIST *list;
+
+    state = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY, ctx);
+    CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY, ctx, NULL);
+    if (state == NULL)
+        return;
+
+    list = state->list;
+    if (list != NULL) {
+        if (!CRYPTO_THREAD_write_lock(list->lock))
+            return;
+        rand_thread_unlink(state, 1);
+        state->list = NULL;
+        CRYPTO_THREAD_unlock(list->lock);
+        rand_thread_list_free(list);
+    }
+    OPENSSL_free(state);
+}
+
+static RAND_THREAD *rand_get_thread_state(OSSL_LIB_CTX *ctx,
+    RAND_GLOBAL *dgbl, int create)
+{
+    RAND_THREAD *state;
+    RAND_THREAD_LIST *oldlist, *list = dgbl->threads;
+    int is_new = 0;
+
+    ctx = ossl_lib_ctx_get_concrete(ctx);
+    if (ctx == NULL)
+        return NULL;
+
+    state = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY, ctx);
+    if (state != NULL && state->list == list)
+        return state;
+    if (!create)
+        return NULL;
+
+    if (state == NULL) {
+        state = OPENSSL_zalloc(sizeof(*state));
+        if (state == NULL)
+            return NULL;
+        if (!ossl_init_thread_start(NULL, ctx, rand_delete_thread_state)
+            || !CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY,
+                ctx, state)) {
+            OPENSSL_free(state);
+            return NULL;
+        }
+        is_new = 1;
+    } else {
+        oldlist = state->list;
+        if (oldlist != NULL) {
+            if (!CRYPTO_THREAD_write_lock(oldlist->lock))
+                return NULL;
+            rand_thread_unlink(state, 1);
+            state->list = NULL;
+            CRYPTO_THREAD_unlock(oldlist->lock);
+            rand_thread_list_free(oldlist);
+        }
+    }
+
+    if (!rand_thread_list_up_ref(list)) {
+        if (is_new) {
+            CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY, ctx, NULL);
+            OPENSSL_free(state);
+        }
+        return NULL;
+    }
+    if (!CRYPTO_THREAD_write_lock(list->lock)) {
+        rand_thread_list_free(list);
+        if (is_new) {
+            CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_KEY, ctx, NULL);
+            OPENSSL_free(state);
+        }
+        return NULL;
+    }
+    state->list = list;
+    state->next = list->head;
+    if (state->next != NULL)
+        state->next->prev = state;
+    list->head = state;
+    state->linked = 1;
+    CRYPTO_THREAD_unlock(list->lock);
+    return state;
+}
+
 /*
  * Initialize the OSSL_LIB_CTX global DRBGs on first use.
  * Returns the allocated global data on success or NULL on failure.
@@ -462,6 +633,7 @@ void *ossl_rand_ctx_new(OSSL_LIB_CTX *libctx)
         return NULL;
 
     dgbl->seed_strict = -1;
+    dgbl->is_global_default = ossl_lib_ctx_is_global_default(libctx);
 
 #ifndef FIPS_MODULE
     /*
@@ -480,10 +652,15 @@ void *ossl_rand_ctx_new(OSSL_LIB_CTX *libctx)
     if (dgbl->lock == NULL)
         goto err1;
 
+    dgbl->threads = rand_thread_list_new();
+    if (dgbl->threads == NULL)
+        goto err2;
+
     return dgbl;
 
-err1:
+err2:
     CRYPTO_THREAD_lock_free(dgbl->lock);
+err1:
 #ifndef FIPS_MODULE
 err0:
     OPENSSL_free(dgbl->random_provider_name);
@@ -495,9 +672,19 @@ err0:
 void ossl_rand_ctx_free(void *vdgbl)
 {
     RAND_GLOBAL *dgbl = vdgbl;
+    RAND_THREAD_LIST *list;
+    RAND_THREAD *state;
 
     if (dgbl == NULL)
         return;
+
+    list = dgbl->threads;
+    if (!CRYPTO_THREAD_write_lock(list->lock))
+        return;
+    while ((state = list->head) != NULL)
+        rand_thread_unlink(state, !dgbl->is_global_default);
+    CRYPTO_THREAD_unlock(list->lock);
+    rand_thread_list_free(list);
 
     CRYPTO_THREAD_lock_free(dgbl->lock);
     EVP_RAND_CTX_free(dgbl->primary);
@@ -513,24 +700,6 @@ void ossl_rand_ctx_free(void *vdgbl)
     OPENSSL_free(dgbl->seed_propq);
 
     OPENSSL_free(dgbl);
-}
-
-static void rand_delete_thread_state(void *arg)
-{
-    OSSL_LIB_CTX *ctx = arg;
-    RAND_GLOBAL *dgbl = rand_get_global(ctx);
-    EVP_RAND_CTX *rand;
-
-    if (dgbl == NULL)
-        return;
-
-    rand = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx);
-    CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx, NULL);
-    EVP_RAND_CTX_free(rand);
-
-    rand = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx);
-    CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx, NULL);
-    EVP_RAND_CTX_free(rand);
 }
 
 #if !defined(FIPS_MODULE) || !defined(OPENSSL_NO_FIPS_JITTER)
@@ -920,35 +1089,25 @@ EVP_RAND_CTX *RAND_get0_primary(OSSL_LIB_CTX *ctx)
 static EVP_RAND_CTX *rand_get0_public(OSSL_LIB_CTX *ctx, RAND_GLOBAL *dgbl)
 {
     EVP_RAND_CTX *rand, *primary;
+    RAND_THREAD *state;
     OSSL_LIB_CTX *origctx = ctx;
-
-    ctx = ossl_lib_ctx_get_concrete(ctx);
-
-    if (ctx == NULL)
-        return NULL;
 
     if (dgbl == NULL)
         return NULL;
 
-    rand = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx);
+    state = rand_get_thread_state(ctx, dgbl, 1);
+    if (state == NULL)
+        return NULL;
+    rand = state->public;
     if (rand == NULL) {
         primary = rand_get0_primary(origctx, dgbl);
         if (primary == NULL)
             return NULL;
 
-        /*
-         * If the private is also NULL then this is the first time we've
-         * used this thread.
-         */
-        if (CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx) == NULL
-            && !ossl_init_thread_start(NULL, ctx, rand_delete_thread_state))
-            return NULL;
+        ctx = ossl_lib_ctx_get_concrete(ctx);
         rand = rand_new_drbg(ctx, primary, SECONDARY_RESEED_INTERVAL,
             SECONDARY_RESEED_TIME_INTERVAL);
-        if (!CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx, rand)) {
-            EVP_RAND_CTX_free(rand);
-            rand = NULL;
-        }
+        state->public = rand;
     }
     return rand;
 }
@@ -967,31 +1126,22 @@ EVP_RAND_CTX *RAND_get0_public(OSSL_LIB_CTX *ctx)
 static EVP_RAND_CTX *rand_get0_private(OSSL_LIB_CTX *ctx, RAND_GLOBAL *dgbl)
 {
     EVP_RAND_CTX *rand, *primary;
+    RAND_THREAD *state;
     OSSL_LIB_CTX *origctx = ctx;
 
-    ctx = ossl_lib_ctx_get_concrete(ctx);
-    if (ctx == NULL)
+    state = rand_get_thread_state(ctx, dgbl, 1);
+    if (state == NULL)
         return NULL;
-
-    rand = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx);
+    rand = state->private;
     if (rand == NULL) {
         primary = rand_get0_primary(origctx, dgbl);
         if (primary == NULL)
             return NULL;
 
-        /*
-         * If the public is also NULL then this is the first time we've
-         * used this thread.
-         */
-        if (CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx) == NULL
-            && !ossl_init_thread_start(NULL, ctx, rand_delete_thread_state))
-            return NULL;
+        ctx = ossl_lib_ctx_get_concrete(ctx);
         rand = rand_new_drbg(ctx, primary, SECONDARY_RESEED_INTERVAL,
             SECONDARY_RESEED_TIME_INTERVAL);
-        if (!CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx, rand)) {
-            EVP_RAND_CTX_free(rand);
-            rand = NULL;
-        }
+        state->private = rand;
     }
     return rand;
 }
@@ -1011,40 +1161,48 @@ EVP_RAND_CTX *RAND_get0_private(OSSL_LIB_CTX *ctx)
 EVP_RAND_CTX *ossl_rand_get0_private_noncreating(OSSL_LIB_CTX *ctx)
 {
     RAND_GLOBAL *dgbl = rand_get_global(ctx);
+    RAND_THREAD *state;
 
     if (dgbl == NULL)
         return NULL;
 
-    return CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx);
+    state = rand_get_thread_state(ctx, dgbl, 0);
+    return state == NULL ? NULL : state->private;
 }
 #endif
 
 int RAND_set0_public(OSSL_LIB_CTX *ctx, EVP_RAND_CTX *rand)
 {
     RAND_GLOBAL *dgbl = rand_get_global(ctx);
+    RAND_THREAD *state;
     EVP_RAND_CTX *old;
-    int r;
 
     if (dgbl == NULL)
         return 0;
-    old = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx);
-    if ((r = CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PUB_KEY, ctx, rand)) > 0)
-        EVP_RAND_CTX_free(old);
-    return r;
+    state = rand_get_thread_state(ctx, dgbl, rand != NULL);
+    if (state == NULL)
+        return rand == NULL;
+    old = state->public;
+    state->public = rand;
+    EVP_RAND_CTX_free(old);
+    return 1;
 }
 
 int RAND_set0_private(OSSL_LIB_CTX *ctx, EVP_RAND_CTX *rand)
 {
     RAND_GLOBAL *dgbl = rand_get_global(ctx);
+    RAND_THREAD *state;
     EVP_RAND_CTX *old;
-    int r;
 
     if (dgbl == NULL)
         return 0;
-    old = CRYPTO_THREAD_get_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx);
-    if ((r = CRYPTO_THREAD_set_local_ex(CRYPTO_THREAD_LOCAL_DRBG_PRIV_KEY, ctx, rand)) > 0)
-        EVP_RAND_CTX_free(old);
-    return r;
+    state = rand_get_thread_state(ctx, dgbl, rand != NULL);
+    if (state == NULL)
+        return rand == NULL;
+    old = state->private;
+    state->private = rand;
+    EVP_RAND_CTX_free(old);
+    return 1;
 }
 
 #ifndef FIPS_MODULE
